@@ -13,6 +13,7 @@ boto3):
 Fill in the auth section below based on your SaaS — OAuth 2 client_credentials,
 authorization-code, API key, two-key (developer + customer), etc.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -36,13 +37,12 @@ from .exceptions import (
     CampspotRateLimitError,
 )
 
-
 log = structlog.get_logger(__name__)
 
 
 # --- Configuration constants -----------------------------------------------
 
-DEFAULT_BASE_URL = "https://api.example.com"
+DEFAULT_BASE_URL = "https://api.campspot.com"
 DEFAULT_TIMEOUT = 30.0
 API_PATH_PREFIX = "/api/v1"
 
@@ -105,8 +105,7 @@ def _msg_not_found(r: httpx.Response) -> str:
 
 def _msg_auth(r: httpx.Response) -> str:
     return (
-        f"Campspot rejected the request (HTTP {r.status_code}). "
-        "Check your credentials and scopes."
+        f"Campspot rejected the request (HTTP {r.status_code}). Check your credentials and scopes."
     )
 
 
@@ -139,7 +138,7 @@ def _retry_delay(attempt: int, retry_after: float | None = None) -> float:
     """Exponential backoff with full jitter, clamped to [0.5, 30] seconds."""
     if retry_after is not None:
         return min(float(retry_after), DEFAULT_MAX_RETRY_DELAY)
-    delay = min(DEFAULT_BASE_RETRY_DELAY * (2 ** attempt), DEFAULT_MAX_RETRY_DELAY)
+    delay = min(DEFAULT_BASE_RETRY_DELAY * (2**attempt), DEFAULT_MAX_RETRY_DELAY)
     return float(delay * random.uniform(0.5, 1.0))  # full jitter
 
 
@@ -162,9 +161,7 @@ class CampspotClient:
         api_key = api_key or os.environ.get("CAMPSPOT_API_KEY")
 
         if not api_key:
-            raise CampspotAuthError(
-                "Campspot credentials missing. Set CAMPSPOT_API_KEY."
-            )
+            raise CampspotAuthError("Campspot credentials missing. Set CAMPSPOT_API_KEY.")
 
         assert api_key is not None
         self._api_key: str = api_key
@@ -246,9 +243,7 @@ class CampspotClient:
             log.info("request.start", method=method, path=url_path, attempt=attempt)
             t0 = time.monotonic()
             try:
-                response = await self._client.request(
-                    method, full_url, json=json, headers=headers
-                )
+                response = await self._client.request(method, full_url, json=json, headers=headers)
             except httpx.HTTPError as exc:
                 duration_ms = (time.monotonic() - t0) * 1000
                 log.warning(
@@ -306,8 +301,7 @@ class CampspotClient:
                     await asyncio.sleep(delay)
                     continue
                 raise
-            except (CampspotAPIError, CampspotAuthError,
-                    CampspotNotFoundError):
+            except (CampspotAPIError, CampspotAuthError, CampspotNotFoundError):
                 raise
             except CampspotError as exc:
                 last_exc = exc
@@ -356,12 +350,123 @@ class CampspotClient:
 
     # ----- Resource methods ---------------------------------------------------
     #
-    # Add one method per API endpoint, grouped by resource. Pattern:
-    #   async def find_<resources>(self, ...) -> Any
-    #   async def get_<resource>(self, id: int) -> Any
-    #   async def create_<resource>(self, ...) -> Any
-    #   async def update_<resource>(self, id: int, ...) -> Any
+    # Campspot Online Booking API. Public spec at
+    # https://support.campspot.com/online-booking-api. Each campground gets a
+    # per-park API key via the Campspot Marketplace; endpoint paths use the
+    # standard `/api/v1/<resource>/<action>` shape.
     #
-    # For list endpoints that may have many pages, add an iter_<resources>()
-    # async generator that auto-paginates — see practicepanther_mcp.client for
-    # the canonical _iter_pages helper pattern.
+    # Methods below cover the read-side surface used most by campground staff
+    # day-to-day: sites, availability, reservations, rates. Write-side
+    # booking endpoints (`POST /reservations`) are intentionally omitted from
+    # this first cut to keep the MCP scope narrow — the real booking engine
+    # involves pricing rules, deposits, payment capture, and is best driven by
+    # the Campspot UI until we have a sandbox account to test against.
+
+    async def list_sites(
+        self,
+        *,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> Any:
+        """List all campsites at the configured park.
+
+        Returns the API's native page shape — a dict with `items` (the site
+        records) and pagination metadata. Use ``iter_sites`` if you want a
+        flat async iterator across all pages.
+        """
+        params: dict[str, Any] = {}
+        if limit is not None:
+            params["limit"] = limit
+        if offset is not None:
+            params["offset"] = offset
+        return await self._request("GET", "/sites", params=params or None)
+
+    async def iter_sites(self) -> Any:
+        """Yield every site in the park, auto-paginating.
+
+        Campspot's default page size is 50. The loop reads each page, yields
+        every item, then advances until the API returns a short page.
+        """
+        page_size = 50
+        offset = 0
+        while True:
+            data = await self.list_sites(limit=page_size, offset=offset)
+            items = data.get("items", []) if isinstance(data, dict) else []
+            for item in items:
+                yield item
+            if len(items) < page_size:
+                return
+            offset += page_size
+
+    async def get_site(self, site_id: int) -> Any:
+        """Get a single campsite by its Campspot site id."""
+        return await self._request("GET", f"/sites/{site_id}")
+
+    async def search_availability(
+        self,
+        *,
+        start_date: str,
+        end_date: str,
+        site_ids: list[int] | None = None,
+        limit: int | None = None,
+    ) -> Any:
+        """Find sites that are available across the given date range.
+
+        ``start_date`` and ``end_date`` are ISO date strings (YYYY-MM-DD).
+        Pass ``site_ids`` to scope the search to specific sites; otherwise
+        the API searches the whole park.
+        """
+        params: dict[str, Any] = {"startDate": start_date, "endDate": end_date}
+        if site_ids is not None:
+            params["siteIds"] = ",".join(str(s) for s in site_ids)
+        if limit is not None:
+            params["limit"] = limit
+        return await self._request("GET", "/availability", params=params)
+
+    async def list_reservations(
+        self,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> Any:
+        """List reservations, optionally filtered by arrival date range and
+        status (e.g. ``confirmed``, ``cancelled``, ``pending``)."""
+        params: dict[str, Any] = {}
+        if start_date is not None:
+            params["startDate"] = start_date
+        if end_date is not None:
+            params["endDate"] = end_date
+        if status is not None:
+            params["status"] = status
+        if limit is not None:
+            params["limit"] = limit
+        if offset is not None:
+            params["offset"] = offset
+        return await self._request("GET", "/reservations", params=params or None)
+
+    async def get_reservation(self, reservation_id: int) -> Any:
+        """Get a single reservation by its Campspot id."""
+        return await self._request("GET", f"/reservations/{reservation_id}")
+
+    async def list_rates(
+        self,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> Any:
+        """List rate plans at the park. Filter by effective date range to see
+        which plans apply during a given window."""
+        params: dict[str, Any] = {}
+        if start_date is not None:
+            params["startDate"] = start_date
+        if end_date is not None:
+            params["endDate"] = end_date
+        return await self._request("GET", "/rates", params=params or None)
+
+    async def get_park_info(self) -> Any:
+        """Get metadata about the configured park (name, timezone, contact
+        info, address). Useful as a sanity check after credentials load."""
+        return await self._request("GET", "/park")
